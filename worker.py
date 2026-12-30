@@ -43,6 +43,14 @@ FLUSH_PRICE_MAJOR, FLUSH_PRICE_ALT = 0.50, 1.0
 TAKER_SHARE, BLOFIN_TAKER_MIN_USD, HL_VOL_MULT_MIN = 0.65, 100_000, 2.0
 DISP_CFG = {"blofin": dict(vol=6.0, atr=2.5, rng=0.6, min_vol=100_000),
             "hyperliquid": dict(vol=9.0, atr=3.0, rng=1.0, min_vol=500_000)}
+# Liquid majors variant (Fred 2026-12-30 16:23, replay-tested 12 liquid coins,
+# BloFin 3.5d/HL 7.3d): current 1.44+0.27/day, 3x+body>ATR 3.17+1.10,
+# 4x+body>ATR 2.60+0.82 adopted liquid-only, other filters unchanged.
+DISP_LIQUID = {"BTC", "ETH", "SOL", "XRP", "DOGE", "BNB",
+               "HYPE", "LINK", "SUI", "AVAX", "LTC", "ADA"}
+DISP_LIQUID_VOL = 4.0
+SQUEEZE_FUNDING_GATE_PCT = 0.15
+WORKER_VERSION = "2026-12-30-fred2"  # funding gate, invalidation, setup labels, liquid disp 4x
 PREFILTER_PRICE_PCT, MAX_CANDLE_FETCHES = 0.45, 40
 COOLDOWN, NEAR_COOLDOWN, HOURLY_CAP = 30 * 60, 15 * 60, 6
 GAP_MIN_SEC, REF_CLEAN_MAX_AGE = 180, 390
@@ -229,19 +237,84 @@ def btc_tag(coin, direction_sign, btc_pct):
             "btc_ref": "blofin:BTC-USDT"}
 
 def funding_fields(rate_8h, flow_dir):
+    """Crowded flag |0.10%|; squeeze_fuel gated behind deep crowding
+    |0.15%|/8h (Fred 2026-12-30). TAO -0.27% passes. Label only."""
     if rate_8h is None:
         return {"funding_8h_pct": None, "funding_flag": "unknown",
-                "funding_interpretation": "funding_unavailable"}
+                "funding_interpretation": "funding_unavailable",
+                "funding_deep_crowded": False, "squeeze_gate_passed": False}
     pct = rate_8h * 100
     flag = "crowded" if abs(pct) >= 0.10 else ("elevated" if abs(pct) >= 0.05 else "neutral")
+    deep = abs(pct) >= SQUEEZE_FUNDING_GATE_PCT
     if flag == "neutral":
         interp = "neutral"
     else:
         with_flow = (1 if pct > 0 else -1) == flow_dir
-        interp = (("late_leverage_warning" if with_flow else "squeeze_fuel") if flag == "crowded"
-                  else ("elevated_with_flow" if with_flow else "elevated_against_flow"))
+        if flag == "crowded":
+            interp = ("late_leverage_warning" if with_flow
+                      else "squeeze_fuel" if deep else "crowded_against_flow")
+        else:
+            interp = "elevated_with_flow" if with_flow else "elevated_against_flow"
     return {"funding_8h_pct": round(pct, 4), "funding_flag": flag,
-            "funding_interpretation": interp}
+            "funding_interpretation": interp, "funding_deep_crowded": deep,
+            "squeeze_gate_passed": bool(deep and flag == "crowded"),
+            "squeeze_funding_gate_pct": SQUEEZE_FUNDING_GATE_PCT}
+
+def candle_context(candles_list, direction_sign, ref_price=None, invalidation_for=None):
+    cs = [c for c in (candles_list or []) if c.get("confirm", "1") == "1"]
+    if not cs:
+        return {}
+    trig = cs[-1]
+    prior12 = cs[-13:-1] or cs[:-1] or cs
+    swing_high = max(c["high"] for c in prior12)
+    swing_low = min(c["low"] for c in prior12)
+    close = trig["close"]
+    def move_pct(n):
+        if len(cs) <= n or not cs[-1 - n]["close"]:
+            return None
+        return round((close - cs[-1 - n]["close"]) / cs[-1 - n]["close"] * 100, 3)
+    window = cs[-60:]
+    hi = max(c["high"] for c in window); lo = min(c["low"] for c in window)
+    out = {"trigger_candle_ts": trig["ts"], "trigger_candle_open": trig["open"],
+           "trigger_candle_high": trig["high"], "trigger_candle_low": trig["low"],
+           "trigger_candle_close": close, "swing_high_12": swing_high,
+           "swing_low_12": swing_low, "move_1h_pct": move_pct(12),
+           "move_4h_pct": move_pct(48),
+           "range_position_5h": round((close - lo) / (hi - lo), 3) if hi > lo else None,
+           "invalidation_for": invalidation_for or ("long" if direction_sign > 0 else "short"),
+           "invalidation_level": trig["low"] if direction_sign > 0 else trig["high"],
+           "structural_invalidation": swing_low if direction_sign > 0 else swing_high}
+    if ref_price:
+        out["oi_buildup_start_price"] = ref_price
+    return out
+
+EXTENDED_4H_PCT, EXTENDED_1H_PCT = 15.0, 8.0
+
+def setup_fields(direction_sign, funding_pct, move_1h_pct, move_4h_pct,
+                 scanner="oi_spike"):
+    ext_4h = (move_4h_pct or 0) * direction_sign
+    ext_1h = (move_1h_pct or 0) * direction_sign
+    extended = ext_4h >= EXTENDED_4H_PCT or ext_1h >= EXTENDED_1H_PCT
+    deep = funding_pct is not None and abs(funding_pct) >= SQUEEZE_FUNDING_GATE_PCT
+    if scanner == "oi_flush":
+        label, disp = "exhaustion_fade", "[EXHAUSTION FADE]"
+        reason = "OI flush proxy: forced closes exhausting, fade after absorption"
+        if deep:
+            reason += f"; funding {funding_pct}% deeply crowded (squeeze gate passed)"
+    elif extended:
+        label, disp = "exhaustion_late_chase", "[EXHAUSTION / LATE CHASE]"
+        reason = (f"already extended {ext_4h:.1f}%/4h, {ext_1h:.1f}%/1h in direction "
+                  f"(thresholds {EXTENDED_4H_PCT}%/4h, {EXTENDED_1H_PCT}%/1h)")
+    elif deep:
+        crowded_side = 1 if funding_pct > 0 else -1
+        label, disp = "squeeze_candidate", "[SQUEEZE CANDIDATE]"
+        reason = (f"funding {funding_pct}%/8h deeply crowded "
+                  f"({'late crowded leverage, squeeze risk against flow' if crowded_side == direction_sign else 'crowded opposite side squeezed by flow'})")
+    else:
+        label, disp = "trend_continuation", "[TREND CONTINUATION]"
+        reason = "not extended, funding not deeply crowded"
+    return {"setup_label": label, "setup_tag": disp, "setup_reason": reason,
+            "extended_move": bool(extended)}
 
 def window_fields(ref_age):
     return {"window_minutes": round(ref_age / 60, 1),
@@ -264,6 +337,8 @@ def build_embed(scanner_label, event):
     fields = []
     for v in venues:
         lines = [f"Direction: {v.get('direction','-')}"]
+        if v.get("setup_tag"):
+            lines.append(f"{v['setup_tag']} {v.get('setup_reason','')}")
         if "oi_change_pct_5m" in v:
             lines.append(f"OI 5m: {v['oi_change_pct_5m']:+.2f}% ({_fmt_usd(v.get('oi_change_usd_5m',0))})")
         if "flow_dominant_share" in v:
@@ -284,6 +359,12 @@ def build_embed(scanner_label, event):
                          f"{v.get('funding_interpretation','')}")
         if v.get("btc_trend_tag") and v["btc_trend_tag"] != "btc_neutral":
             lines.append(f"BTC 15m: {v.get('btc_15m_pct')}% — {v['btc_trend_tag']}")
+        if v.get("invalidation_level") is not None:
+            lines.append(f"Invalidation ({v.get('invalidation_for','')}): {v['invalidation_level']} "
+                         f"(trigger H/L {v.get('trigger_candle_high')}/{v.get('trigger_candle_low')}, "
+                         f"swing12 {v.get('swing_high_12')}/{v.get('swing_low_12')})")
+        if v.get("oi_buildup_start_price") is not None:
+            lines.append(f"OI buildup start: {v['oi_buildup_start_price']}")
         lines.append(f"Price: {v.get('price', v.get('close', v.get('next_close','-')))}")
         fields.append({"name": str(v.get("venue", "venue")).title(),
                        "value": "\n".join(lines), "inline": True})
@@ -370,6 +451,33 @@ def atr_fields(venue, inst, price, move_in_flow_dir_pct):
     except Exception:
         return {}
 
+def context_fields(venue, inst, price, move_in_flow_dir_pct, trade_dir,
+                   ref_price, funding_pct, scanner_key):
+    try:
+        cs = [c for c in candles(venue, inst, 60) if c["confirm"] == "1"]
+    except Exception:
+        cs = []
+    out = {}
+    if len(cs) >= 16 and price:
+        prior = cs[:-1]
+        trs = [max(prior[i]["high"] - prior[i]["low"],
+                   abs(prior[i]["high"] - prior[i-1]["close"]),
+                   abs(prior[i]["low"] - prior[i-1]["close"]))
+               for i in range(1, len(prior))]
+        atr = sum(trs[-14:]) / 14 if len(trs) >= 14 else 0
+        if atr > 0:
+            atr_pct = atr / price * 100
+            out.update({"atr14_5m": round(atr, 8),
+                        "atr_pct_of_price": round(atr_pct, 4),
+                        "price_move_atr_multiple":
+                            round(move_in_flow_dir_pct / atr_pct, 2) if atr_pct else None})
+    inv_for = ("fade_long" if trade_dir > 0 else "fade_short") if scanner_key == "oi_flush" else None
+    out.update(candle_context(cs, trade_dir, ref_price=ref_price,
+                              invalidation_for=inv_for))
+    out.update(setup_fields(trade_dir, funding_pct, out.get("move_1h_pct"),
+                            out.get("move_4h_pct"), scanner=scanner_key))
+    return out
+
 def merge_and_cap(state, scanner_key, raw, now, merge_key):
     by = {}
     for a in raw:
@@ -444,13 +552,6 @@ def oi_scan(state, mode, universes, cv_map, btc_pct, now):
             if mode == "spike":
                 payload["direction"] = ("aggressive_buying_new_longs" if flow_dir > 0
                                         else "aggressive_selling_new_shorts")
-                fr = None
-                try:
-                    fr = (blofin_funding_rate(u["instId"]) if venue == "blofin"
-                          else u.get("funding_8h"))
-                except Exception:
-                    fr = None
-                payload.update(funding_fields(fr, flow_dir))
             else:
                 payload["direction"] = "long_flush" if price_pct < 0 else "short_squeeze"
                 payload["alert_type"] = "exhaustion_fade_watch"
@@ -459,7 +560,18 @@ def oi_scan(state, mode, universes, cv_map, btc_pct, now):
                                    "exhausting; proxy = OI drop + displacement + flow, "
                                    "not liquidation prints")
             payload.update(btc_tag(u["base"], flow_dir, btc_pct))
-            payload.update(atr_fields(venue, u["instId"], u["last"], price_pct * flow_dir))
+            fr = None
+            try:
+                fr = (blofin_funding_rate(u["instId"]) if venue == "blofin"
+                      else u.get("funding_8h"))
+            except Exception:
+                fr = None
+            payload.update(funding_fields(fr, flow_dir))
+            trade_dir = flow_dir if mode == "spike" else -flow_dir
+            payload.update(context_fields(venue, u["instId"], u["last"],
+                                          price_pct * flow_dir, trade_dir,
+                                          ref[2], payload.get("funding_8h_pct"),
+                                          f"oi_{mode}"))
             if price_ok and flow_ok and payload["gap_affected"]:
                 if now - state.near_cd[key_name].get(key, 0) >= NEAR_COOLDOWN:
                     near.append({**payload, "kind": "gap_affected_candidate"})
@@ -480,7 +592,8 @@ def oi_scan(state, mode, universes, cv_map, btc_pct, now):
                                 "venue": venue, "instId": u["instId"], "coin": u["base"],
                                 "direction": payload["direction"], "alert_ts": now,
                                 "flush_candle_ts": fc["ts"], "flush_open": fc["open"],
-                                "flush_close": fc["close"]})
+                                "flush_close": fc["close"], "flush_high": fc["high"],
+                                "flush_low": fc["low"]})
                     except Exception:
                         pass
             else:
@@ -552,14 +665,22 @@ def absorption_check(pending, cv_map, now):
           "flush_direction_flow_share": round(flush_share, 3),
           "flow_method": flow_method, "ts": now,
           "check_delay_sec": now - pending["alert_ts"],
-          "gap_affected": now - pending["alert_ts"] > 900}
+          "gap_affected": now - pending["alert_ts"] > 900,
+          "setup_label": "exhaustion_fade", "setup_tag": "[EXHAUSTION FADE]",
+          "invalidation_for": "fade_long" if pending["direction"] == "long_flush" else "fade_short",
+          "invalidation_level": pending.get("flush_low") if pending["direction"] == "long_flush" else pending.get("flush_high"),
+          "trigger_candle_high": pending.get("flush_high"),
+          "trigger_candle_low": pending.get("flush_low")}
     if reclaim_ok and flush_share < 0.50:
         return "confirmed", {**ev, "kind": "absorption_confirmed_would_alert"}
     return "rejected", {**ev, "kind": "absorption_not_confirmed"}
 
 # ---------------- displacement ----------------
-def disp_evaluate(cs, venue):
-    cfg = DISP_CFG[venue]
+def disp_evaluate(cs, venue, coin=None):
+    cfg = dict(DISP_CFG[venue])
+    liquid = coin in DISP_LIQUID
+    if liquid:
+        cfg['vol'] = DISP_LIQUID_VOL
     if len(cs) < 22:
         return None
     c, prev = cs[-1], cs[:-1]
@@ -575,12 +696,22 @@ def disp_evaluate(cs, venue):
     close_pos = (c["close"] - c["low"]) / rng
     direction = ("bullish_displacement" if close_pos >= 0.75 else
                  "bearish_displacement" if close_pos <= 0.25 else None)
+    body = abs(c["close"] - c["open"])
     stats = {"candle_ts": c["ts"], "close": c["close"], "vol_mult": round(vol_mult, 2),
              "range_pct": round(range_pct, 3), "range_vs_atr": round(rng / atr, 2),
+             "body_vs_atr": round(body / atr, 2),
              "close_position": round(close_pos, 2), "direction": direction,
-             "candle_vol_usd": round(c["vol_quote"])}
+             "candle_vol_usd": round(c["vol_quote"]),
+             "coin_tier": "liquid_major" if liquid else "alt",
+             "vol_threshold": cfg["vol"]}
+    if direction:
+        dir_sign = 1 if direction == "bullish_displacement" else -1
+        stats.update(candle_context(cs, dir_sign))
+        stats.update(setup_fields(dir_sign, None, stats.get("move_1h_pct"),
+                                  stats.get("move_4h_pct"), scanner="displacement"))
     passes = (vol_mult >= cfg["vol"] and rng >= cfg["atr"] * atr
-              and range_pct >= cfg["rng"] and bool(direction))
+              and range_pct >= cfg["rng"] and bool(direction)
+              and (body > atr if liquid else True))
     if passes and c["vol_quote"] >= cfg["min_vol"]:
         return stats
     if passes:
@@ -611,14 +742,14 @@ def disp_scan(state, universes, btc_pct, now):
         for _m, u, move, ref_age in candidates[:MAX_CANDLE_FETCHES]:
             inst, key = u["instId"], f"{venue}:{u['instId']}"
             try:
-                cs = [c for c in candles(venue, inst, 40) if c["confirm"] == "1"]
+                cs = [c for c in candles(venue, inst, 60) if c["confirm"] == "1"]
                 fetched += 1
             except Exception:
                 errors += 1; continue
             if not cs or state.disp_seen.get(key) == cs[-1]["ts"]:
                 continue
             state.disp_seen[key] = cs[-1]["ts"]
-            r = disp_evaluate(cs, venue)
+            r = disp_evaluate(cs, venue, u["base"])
             if not r:
                 continue
             if "near" in r:
@@ -627,10 +758,22 @@ def disp_scan(state, universes, btc_pct, now):
             payload = {"scanner": "displacement", "venue": venue, "instId": inst,
                        "coin": u["base"], "price": u["last"], **r, "ts": now,
                        "ref_age_sec": ref_age, **window_fields(ref_age)}
-            payload.update(btc_tag(u["base"],
-                                   1 if r["direction"] == "bullish_displacement" else -1,
-                                   btc_pct))
-            if venue == "hyperliquid" and r["vol_mult"] < 12.0:
+            dir_sign = 1 if r["direction"] == "bullish_displacement" else -1
+            payload.update(btc_tag(u["base"], dir_sign, btc_pct))
+            fr = None
+            try:
+                fr = (blofin_funding_rate(inst) if venue == "blofin"
+                      else u.get("funding_8h"))
+            except Exception:
+                fr = None
+            payload.update(funding_fields(fr, dir_sign))
+            payload.update(setup_fields(dir_sign, payload.get("funding_8h_pct"),
+                                        payload.get("move_1h_pct"),
+                                        payload.get("move_4h_pct"),
+                                        scanner="displacement"))
+            if payload.get("coin_tier") == "liquid_major" and r["vol_mult"] < DISP_CFG[venue]["vol"]:
+                payload["comparison"] = "new_liquid_4x_band"
+            elif venue == "hyperliquid" and r["vol_mult"] < 12.0:
                 payload["comparison"] = "new_9x_band_would_miss_at_12x"
             if now - state.cd["displacement"].get(key, 0) < COOLDOWN:
                 near.append({**payload, "kind": "suppressed_cooldown"}); continue
@@ -670,7 +813,7 @@ def process_backfill(state, universes, now):
             if not (pend["gap_start_ts"] * 1000 < c["ts"] + 300_000
                     and c["ts"] < pend["gap_end_ts"] * 1000) or i < 21:
                 continue
-            r = disp_evaluate(cs[:i + 1], venue)
+            r = disp_evaluate(cs[:i + 1], venue, base)
             if not r:
                 continue
             if "near" in r:
@@ -686,7 +829,9 @@ def process_backfill(state, universes, now):
                   "backfill": True, "venue": venue, "instId": inst, "coin": base,
                   "price": c["close"], **r, "ts": now,
                   "gap_start_ts": pend["gap_start_ts"], "gap_end_ts": pend["gap_end_ts"]}
-            if venue == "hyperliquid" and r["vol_mult"] < 12.0:
+            if r.get("coin_tier") == "liquid_major" and r["vol_mult"] < DISP_CFG[venue]["vol"]:
+                ev["comparison"] = "new_liquid_4x_band"
+            elif venue == "hyperliquid" and r["vol_mult"] < 12.0:
                 ev["comparison"] = "new_9x_band_would_miss_at_12x"
             events.append(ev); pend["events_found"] += 1
     stats = {"gap_start_ts": pend["gap_start_ts"], "gap_end_ts": pend["gap_end_ts"],
@@ -807,7 +952,7 @@ def poll(state, poll_no):
 def main():
     start = time.time()
     state = State()
-    log({"kind": "start", "mode": MODE, "time_dhaka": dhaka(int(start)),
+    log({"kind": "start", "version": WORKER_VERSION, "mode": MODE, "time_dhaka": dhaka(int(start)),
          "poll_sec": POLL_SEC, "max_runtime_sec": MAX_RUNTIME_SEC,
          "note": "warmup: OI history rebuilds ~5m after (re)start; "
                  "cooldown/cap state resets on restart",
@@ -868,7 +1013,22 @@ def selftest():
         assert post_alerts("oi_spike", [spike]) == []
     # funding / btc tag logic
     assert funding_fields(-0.0027, -1)["funding_interpretation"] == "late_leverage_warning"
+    assert funding_fields(-0.0027, -1)["squeeze_gate_passed"] is True  # TAO -0.27%
     assert funding_fields(0.0015, -1)["funding_interpretation"] == "squeeze_fuel"
+    assert funding_fields(0.0012, -1)["funding_interpretation"] == "crowded_against_flow"
+    assert funding_fields(0.0012, -1)["squeeze_gate_passed"] is False
+    # setup labels: extended > squeeze > continuation; flush = exhaustion fade
+    assert setup_fields(1, 0.01, 1, 16)["setup_label"] == "exhaustion_late_chase"
+    assert setup_fields(-1, -0.27, -1, -3)["setup_label"] == "squeeze_candidate"
+    assert setup_fields(1, 0.02, 0.5, 2)["setup_label"] == "trend_continuation"
+    assert setup_fields(1, 0.2, 0, 0, scanner="oi_flush")["setup_tag"] == "[EXHAUSTION FADE]"
+    # invalidation from trigger candle
+    ctx = candle_context(cs, 1, ref_price=99.5)
+    assert ctx["invalidation_level"] == 99.9 and ctx["oi_buildup_start_price"] == 99.5
+    # liquid displacement 4x: 5x volume passes for BTC, fails 6x for alt
+    cs2 = [{**c, "vol_quote": 30_000.0} for c in cs]; cs2[-1] = {**cs[-1], "vol_quote": 150_000.0}
+    assert "near" not in disp_evaluate(cs2, "blofin", "BTC")
+    assert "near" in disp_evaluate(cs2, "blofin", "PEPE")
     assert btc_tag("ETH", 1, -0.5)["btc_trend_tag"] == "btc_headwind"
     assert btc_tag("BTC", 1, -0.5) == {}
     # cap merge: 7 raw same-poll alerts -> 6 events + 1 capped
