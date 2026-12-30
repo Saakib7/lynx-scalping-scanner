@@ -1,0 +1,35 @@
+name: scalping-loop
+
+# Auto-chaining 6h loop: cron fires every 5 min (odd minutes, off the
+# congested :00/:30 marks). The concurrency group lets ONE loop run and
+# ONE wait queued; extra scheduled runs replace the queued one instead of
+# piling up. When the running loop exits after ~5h50m, the queued run
+# starts within seconds — no manual restart every 6 hours.
+on:
+  schedule:
+    - cron: "2,7,12,17,22,27,32,37,42,47,52,57 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: scalping-loop
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      # Shadow by default. To go live: repo Settings -> Secrets and
+      # variables -> Actions -> Variables -> add MODE = live.
+      # Delete the variable (or set MODE = shadow) to stop posting.
+      MODE: ${{ vars.MODE || 'shadow' }}
+      DISCORD_WEBHOOK_OI_SPIKE: ${{ secrets.DISCORD_WEBHOOK_OI_SPIKE }}
+      DISCORD_WEBHOOK_OI_FLUSH: ${{ secrets.DISCORD_WEBHOOK_OI_FLUSH }}
+      DISCORD_WEBHOOK_DISPLACEMENT: ${{ secrets.DISCORD_WEBHOOK_DISPLACEMENT }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run scalping scanners (shadow unless MODE=live)
+        run: python3 -u worker.py
